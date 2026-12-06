@@ -1129,6 +1129,9 @@ class DockerEnvironment(BaseEnvironment):
 
     # --- "No such container" recovery ---
     _NO_CONTAINER_PATTERNS = ("No such container", "is not running", "no such container")
+    # ``docker inspect`` stderr (lowercased) for an absent target: Docker and Podman say
+    # "no such object", ``docker container inspect`` and older daemons say "no such container".
+    _INSPECT_MISSING_PATTERNS = ("no such object", "no such container")
 
     def _is_container_gone(self, output: str) -> bool:
         """Return True if the output *might* indicate the container is gone.
@@ -1155,24 +1158,23 @@ class DockerEnvironment(BaseEnvironment):
         only report the container gone when Docker itself confirms it is absent
         or not running.
 
-        Fail safe: if the probe can't reach the daemon or times out we return
-        ``False`` so a live container is never torn down on an unverified guess
-        (the original error is surfaced to the caller unchanged).
+        Fail safe: if the probe can't reach the daemon, times out, or exits
+        non-zero without Docker's own "no such object/container" diagnostic, we
+        return ``False`` so a live container is never torn down on an unverified
+        guess (the original error is surfaced to the caller unchanged).
         """
         if not self._container_id:
             return True
-        try:
-            probe = subprocess.run(
-                [self._docker_exe, "inspect", "-f", "{{.State.Running}}", self._container_id],
-                capture_output=True, text=True, timeout=10, check=False,
-            )
-        except (subprocess.TimeoutExpired, OSError) as e:
-            logger.debug("container liveness probe failed: %s — skipping recovery", e)
+        probe = _docker_query(
+            [self._docker_exe, "inspect", "--format", "{{.State.Running}}", self._container_id], timeout=10,
+            fail="container liveness probe failed: %s — skipping recovery")
+        if probe is None:
             return False
         if probe.returncode != 0:
-            # Non-zero almost always means "Error: No such object" — the
-            # container is genuinely gone, so recovery is warranted.
-            return True
+            # The probe runs with check=False, so a daemon or CLI failure (socket refused,
+            # permission denied) also lands here; only the missing-object diagnostic proves absence.
+            stderr = (probe.stderr or "").lower()
+            return any(p in stderr for p in self._INSPECT_MISSING_PATTERNS)
         # rc 0: stdout is "true" (running) or "false" (exists but stopped).
         return probe.stdout.strip().lower() != "true"
 

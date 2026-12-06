@@ -1783,9 +1783,11 @@ def _patch_inspect(monkeypatch, running):
     """Make ``docker inspect -f '{{.State.Running}}'`` report *running*.
 
     *running* may be True/False (container exists) to emit the corresponding
-    ``true``/``false`` line with rc 0, or the string ``"missing"`` to emulate
-    a removed container (rc 1, "No such object"). Other docker subcommands fall
-    back to the standard mock so container creation during recovery still works.
+    ``true``/``false`` line with rc 0, the string ``"missing"`` to emulate
+    a removed container (rc 1, "No such object"), or ``"daemon_error"`` for a
+    non-zero inspect that says nothing about the container (daemon unreachable).
+    Other docker subcommands fall back to the standard mock so container
+    creation during recovery still works.
     """
     base_calls = _mock_subprocess_run(monkeypatch)
     real_run = docker_env.subprocess.run
@@ -1795,6 +1797,12 @@ def _patch_inspect(monkeypatch, running):
             if running == "missing":
                 return subprocess.CompletedProcess(
                     cmd, 1, stdout="", stderr="Error: No such object: x"
+                )
+            if running == "daemon_error":
+                return subprocess.CompletedProcess(
+                    cmd, 1, stdout="",
+                    stderr="Cannot connect to the Docker daemon at unix:///var/run/docker.sock. "
+                    "Is the docker daemon running?",
                 )
             return subprocess.CompletedProcess(
                 cmd, 0, stdout="true\n" if running else "false\n", stderr=""
@@ -1908,6 +1916,48 @@ def test_container_confirmed_gone_reports_state(monkeypatch):
 
     monkeypatch.setattr(docker_env.subprocess, "run", _boom)
     assert env._container_confirmed_gone() is False
+
+
+def test_container_confirmed_gone_ignores_nonzero_probe_without_missing_diagnostic(monkeypatch):
+    """A non-zero ``docker inspect`` comes back as a normal result (``check=False``),
+    so a daemon or CLI failure must not read as "container gone"; only Docker's own
+    missing-object diagnostic (either case, as Podman lowercases it) does."""
+    monkeypatch.setattr(docker_env, "find_docker", lambda: "/usr/bin/docker")
+    _patch_inspect(monkeypatch, running="daemon_error")
+    env = _make_dummy_env(persistent_filesystem=True, persist_across_processes=True)
+    env._container_id = "live"
+    assert env._container_confirmed_gone() is False
+
+    def _podman_missing(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, 125, stdout="", stderr='Error: no such object: "live"')
+
+    monkeypatch.setattr(docker_env.subprocess, "run", _podman_missing)
+    assert env._container_confirmed_gone() is True
+
+
+def test_execute_does_not_recover_when_liveness_probe_errors(monkeypatch):
+    """Output that trips the substring filter plus an inconclusive (non-zero, non-missing)
+    probe must leave the command's single run and its result untouched."""
+    monkeypatch.setattr(docker_env, "find_docker", lambda: "/usr/bin/docker")
+    _patch_inspect(monkeypatch, running="daemon_error")
+    env = _make_dummy_env(persistent_filesystem=True, persist_across_processes=True)
+
+    super_calls = []
+
+    def _fake_super_execute(self, command, cwd="", **kwargs):
+        super_calls.append(command)
+        return {"output": "nginx is not running", "returncode": 3}
+
+    def _fail_recreate(self):
+        pytest.fail("recreation must not run on an inconclusive liveness probe")
+
+    monkeypatch.setattr(docker_env.BaseEnvironment, "execute", _fake_super_execute)
+    monkeypatch.setattr(docker_env.DockerEnvironment, "_recreate_container", _fail_recreate)
+
+    result = env.execute("service nginx status")
+
+    assert super_calls == ["service nginx status"]
+    assert result == {"output": "nginx is not running", "returncode": 3}
 
 
 # ── /dev/shm size tests (ported from nanocoai/nanoclaw#2748) ─────────────────
